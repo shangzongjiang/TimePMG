@@ -19,12 +19,6 @@ import numpy as np
 
 from collections import defaultdict
 
-from sklearn.manifold import TSNE
-from sklearn.decomposition import PCA
-from sklearn.preprocessing import StandardScaler
-import matplotlib.pyplot as plt
-
-from sklearn.cluster import KMeans
 
 # import os
 # os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
@@ -171,7 +165,7 @@ class Model(nn.Module):
                 pass
 
     def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):
-        B,T,N=x_enc.size()
+        B, T, N = x_enc.size()
         # Normalization from Non-stationary Transformer.
         if self.use_norm:
             means = x_enc.mean(1, keepdim=True).detach()
@@ -179,126 +173,60 @@ class Model(nn.Module):
             stdev = torch.sqrt(
                 torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5)
             x_enc /= stdev
-        x_enc=self.dim_mapping(x_enc)
-        all_out=[]
-        for i in range(self.top_K_static_freqs):
-            period=self.static_freq_indices[i]
-            if (self.seq_len)% period != 0:
+
+        x_enc = self.dim_mapping(x_enc)
+
+        # Adaptive multi-scale decomposition (Eq. 5):
+        # For each dominant period p_s, pad X_I to be divisible by p_s,
+        # then ConvLayer (kernel=p_s, stride=p_s) produces T_s = seq_len//p_s subsequences
+        n_scales = len(self.word_size)
+        all_out = []
+        for i in range(n_scales):
+            period = self.static_freq_indices[i]
+            if (self.seq_len) % period != 0:
                 length = (((self.seq_len) // period) + 1) * period
-                padding = torch.zeros([x_enc.shape[0], (length - self.seq_len), x_enc.shape[2]]).to(x_enc.device)
+                padding = torch.zeros([B, (length - self.seq_len), x_enc.shape[2]]).to(x_enc.device)
                 out = torch.cat([x_enc, padding], dim=1)
-                all_out.append(out)
             else:
-                length = (self.seq_len)
                 out = x_enc
-                all_out.append(out)
-        ###multi-scale construction
+            all_out.append(out)
 
-        seq_enc=self.multi_conv(all_out)
+        # Multi-scale temporal feature extraction via period-aware convolution
+        seq_enc = self.multi_conv(all_out)
+
         enc_in = self.layer_norm(self.enc_embedding(x_enc, x_mark_enc))
-        word_all=[]
+
+        # Multi-scale text prototype extraction (Eq. 6):
+        # Linear projections of word token embeddings at each scale
+        word_all = []
         concat_all = []
-        # concat_pca=[]
-        word_output=self.word_embeddings
-
-        for i in range (len(self.word_size)):
-            word_output=self.multi_word_layer[i](word_output.permute(1,0)).permute(1,0)
-
-
+        word_output = self.word_embeddings
+        for i in range(n_scales):
+            word_output = self.multi_word_layer[i](word_output.permute(1, 0)).permute(1, 0)
             word_all.append(word_output)
-            word_expanded=word_output.unsqueeze(0).expand(self.batch_size, -1, -1).permute(0, 2, 1)
+            # Expand text prototypes to match batch size dynamically
+            word_expanded = word_output.unsqueeze(0).expand(B, -1, -1).permute(0, 2, 1)
             result = torch.cat((seq_enc[i].permute(0, 2, 1), word_expanded), dim=-1).permute(0, 2, 1)
             concat_all.append(result)
-            # node_num.append(result.shape[2])
 
-        word_new=torch.cat(word_all,dim=0)
-        dec_out = word_new.detach().cpu().numpy()
-        emb = StandardScaler().fit_transform(dec_out)
-        dec_out = emb.reshape(-1, dec_out.shape[-1])
+        # Group-wise alignment: build incidence matrix and CMC loss (Eq. 8-12)
+        incidence_matrix, loss_con = self.incidence(seq_enc, word_all)
+        loss_con /= B
 
-        emb = PCA(n_components=50, random_state=42).fit_transform(dec_out)
-        # tsne = TSNE(n_components=2, perplexity=30, learning_rate=500, n_iter=1000, random_state=42)
-        # tsne = TSNE(n_components=2, random_state=42)
-        tsne = TSNE(n_components=2, perplexity=10, learning_rate=10, n_iter=3000, init='random', random_state=24,
-                    early_exaggeration=50, metric='cosine', n_jobs=-1)
-        embeddings_2d = tsne.fit_transform(dec_out)
-
-        # 可视化降维后的嵌入
-        plt.figure(figsize=(8, 6))
-        plt.scatter(embeddings_2d[:, 0], embeddings_2d[:, 1],s=10)
-
-        plt.title('t-SNE Visualization of GPT-2 Word Embeddings (Optimized)')
-        plt.xlabel('t-SNE Component 1')
-        plt.ylabel('t-SNE Component 2')
-        plt.tight_layout()
-        plt.savefig('./3.png')
-        plt.show()
-        #### 点边关联矩阵构建
-        # incidence_matrix=torch.tensor(self.incidence(seq_enc,word_all)).to(seq_enc.device)
-        incidence_matrix,loss_con = self.incidence(seq_enc, word_all)
-
-        """
-        ####约束损失设计
-        concat_dim=concat_all[0].reshape(-1,768)
-        pos_indices_local=build_pos_indices_from_edge_index(incidence_matrix[0], num_nodes_per_sample=concat_all[0].shape[1])
-        loss = acl_loss_batched(concat_dim, pos_indices_local, num_nodes_per_sample=concat_all[0].shape[1], tau=0.1)
-        print("ACL Loss:", loss.item())
-        """
-        loss_con/=self.batch_size
-        ####超图卷积
-        # incidence_matrix= torch.tensor(adj_matrix[i]).to(x.device)
-        out_all=[]
-        for i in range(len(self.word_size)):
+        # Hypergraph convolution for group-wise interaction (Eq. 11)
+        out_all = []
+        for i in range(n_scales):
             output = self.hyperatten[i](concat_all[i], incidence_matrix[i])
             out_all.append(output)
 
-        #####loss设计
-
-
-        ####输出拼接（后面加入prompts）
-        # ccc=out_all
+        # Concatenate updated multi-scale features and feed into LLM
         multi_all = torch.cat(out_all, dim=1)
-        dec_out = multi_all.detach().cpu().numpy()
-        dec_out = dec_out.reshape(-1, dec_out.shape[-1])
-        dec_out = dec_out[:5000]
-        # tsne = TSNE(n_components=2, perplexity=30, learning_rate=500, n_iter=1000, random_state=42)
-        # tsne = TSNE(n_components=2, random_state=42)
-        pca = PCA(n_components=50, random_state=42)
-        # tsne = TSNE(n_components=2, perplexity=50, learning_rate=100, n_iter=1000, init='random', random_state=42, early_exaggeration=50, n_jobs=-1)
-        tsne = TSNE(n_components=2, perplexity=10, learning_rate=10, n_iter=3000, init='random', random_state=24,
-                    early_exaggeration=50, metric='cosine', n_jobs=-1)
-        dec_out=pca.fit_transform(dec_out)
-        embeddings_2d = tsne.fit_transform(dec_out)
 
-        # n_clusters = 8
-        # kmeans = KMeans(n_clusters=n_clusters, random_state=42)
-        # labels = kmeans.fit_predict(embeddings_2d)
-        #
-        # plt.figure(figsize=(8, 6))
-        # scatter = plt.scatter(embeddings_2d[:, 0], embeddings_2d[:, 1],
-        #                       c=labels, cmap='tab10', s=10, alpha=0.8)
-        # plt.title("t-SNE + KMeans Clustering", fontsize=14)
-        # plt.axis('off')
-        # plt.savefig('./tsne_embeddings1112.png')
-        # plt.show()
-
-        # 可视化降维后的嵌入
-        plt.figure(figsize=(10, 10))
-        plt.scatter(embeddings_2d[:, 0], embeddings_2d[:, 1])
-
-        plt.title('t-SNE Visualization of GPT-2 Word Embeddings (Optimized)')
-        plt.xlabel('t-SNE Component 1')
-        plt.ylabel('t-SNE Component 2')
-
-        plt.savefig('./3.png')
-        plt.show()
-
-
-        ####LLMs输出
+        # LLM-based forecasting module
         dec_out = self.llm_model(inputs_embeds=multi_all).last_hidden_state
-        ####维度转换
-        dec_out=self.dec_mapping(dec_out)
-        dec_out=self.len_mapping(dec_out.permute(0,2,1)).permute(0,2,1)
+        # Project back to input dimension and target length
+        dec_out = self.dec_mapping(dec_out)
+        dec_out = self.len_mapping(dec_out.permute(0, 2, 1)).permute(0, 2, 1)
 
 
 
