@@ -8,14 +8,13 @@ from layers.Layers import Bottleneck_Construct
 from torch_geometric.nn import MessagePassing
 from torch.nn import Parameter
 from torch_geometric.nn.inits import glorot, zeros
-from torch_geometric.utils import add_self_loops, degree, softmax
+from torch_geometric.utils import softmax
 from transformers.models.gpt2.modeling_gpt2 import GPT2Model
 from transformers import LlamaConfig, LlamaModel
 from transformers.models.gpt2.configuration_gpt2 import GPT2Config
 
 import math
 import torch.nn.functional as F
-import numpy as np
 
 from collections import defaultdict
 
@@ -210,13 +209,14 @@ class Model(nn.Module):
             concat_all.append(result)
 
         # Group-wise alignment: build incidence matrix and CMC loss (Eq. 8-12)
-        incidence_matrix, loss_con = self.incidence(seq_enc, word_all)
+        incidence_matrix, incidence_weights, loss_con = self.incidence(seq_enc, word_all)
         loss_con /= B
 
         # Hypergraph convolution for group-wise interaction (Eq. 11)
         out_all = []
         for i in range(n_scales):
-            output = self.hyperatten[i](concat_all[i], incidence_matrix[i])
+            output = self.hyperatten[i](
+                concat_all[i], incidence_matrix[i], incidence_weights[i])
             out_all.append(output)
 
         # Concatenate updated multi-scale features and feed into LLM
@@ -302,65 +302,55 @@ class incidence_matrix_learn(nn.Module):
 
         self.dropout = nn.Dropout(p=0.1)
 
-    def forward(self,x,word):
-        node_num = []
-        # node_num.append(self.seq_len)
+    def forward(self, x, word):
+        hyperedge_all = []
+        incidence_weights = []
+        batch_size = x[0].size(0)
+        loss_all = x[0].new_zeros(())
 
-        # for i in range(len(self.window_size)):
-        #     layer_size = math.floor(node_num[i] / self.window_size[i])
-        #     node_num.append(layer_size)
-        hyperedge_all=[]
-        B=x[1].size(0)
-        concat_all=[]
-        ####先将时间序列和文本表示拼接
-        for i in range(len(word)):
-            word_expanded=word[i].unsqueeze(0).expand(B,-1,-1).permute(0,2,1)
-            result=torch.cat((x[i].permute(0,2,1),word_expanded),dim=-1)
-            concat_all.append(result)
-            node_num.append(result.shape[2])
-            # print("okkk")
-
-        loss_all=0
         for i in range(len(self.hyper_num)):
-            hypidxc=torch.arange(self.hyper_num[i]).to(x[0].device)
-            nodeidx=torch.arange(node_num[i]).to(x[0].device)
-            hyperen=self.embedhy[i](hypidxc)
-            nodeec=self.embednod[i](nodeidx)
+            word_expanded = word[i].unsqueeze(0).expand(batch_size, -1, -1)
+            node_features = torch.cat((x[i], word_expanded), dim=1)
+            num_nodes = node_features.size(1)
+            node_idx = torch.arange(num_nodes, device=x[i].device)
+            edge_idx = torch.arange(self.hyper_num[i], device=x[i].device)
+            node_embeddings = self.embednod[i](node_idx)
+            edge_embeddings = self.embedhy[i](edge_idx)
 
-            a = torch.mm(nodeec, hyperen.transpose(1, 0))
-            adj=F.softmax(F.relu(self.alpha*a))
-            mask = torch.zeros(nodeec.size(0), hyperen.size(0)).to(x[0].device)
-            mask.fill_(float('0'))
-            s1, t1 = adj.topk(min(adj.size(1),self.k), 1)
-            mask.scatter_(1, t1, s1.fill_(1))
-            adj = adj * mask
-            adj = torch.where(adj > 0.5, torch.tensor(1).to(x[0].device), torch.tensor(0).to(x[0].device))
-            adj = adj[:, (adj != 0).any(dim=0)]
-            matrix_array = torch.tensor(adj, dtype=torch.int)
-            result_list = [list(torch.nonzero(matrix_array[:, col]).flatten().tolist()) for col in
-                           range(matrix_array.shape[1])]
+            # Eq. (8): normalize each node's affinities over hyperedges.
+            scores = self.alpha * (node_embeddings @ edge_embeddings.T)
+            probabilities = F.softmax(F.relu(scores), dim=-1)
+            hypergraph, edge_weight = topk_incidence_st(probabilities, self.k)
 
-            node_list = torch.cat([torch.tensor(sublist) for sublist in result_list if len(sublist) > 0]).tolist()
-            count_list = list(torch.sum(adj, dim=0).tolist())
-            hperedge_list = torch.cat([torch.full((count,), idx) for idx, count in enumerate(count_list, start=0)]).tolist()
-            hypergraph=np.vstack((node_list,hperedge_list))
-
-            hypergraph=torch.tensor(hypergraph).to(x[0].device)
-
-            ####约束损失设计
-            concat_dim = concat_all[i].permute(0,2,1)
-            concat_dim=concat_dim.reshape(-1, concat_dim.size(-1))
-            pos_indices_local = build_pos_indices_from_edge_index(hypergraph,
-                                                                  num_nodes_per_sample=concat_all[i].shape[1])
-            loss = acl_loss_batched(concat_dim, pos_indices_local, num_nodes_per_sample=concat_all[i].shape[1], tau=0.1)
-            # print("ACL Loss:", loss.item())
-            loss_all+=loss
+            # Eq. (12): discrete groups define positive pairs. Gradients to
+            # the structure embeddings flow through GWA's floating weights.
+            positives = build_pos_indices_from_edge_index(hypergraph, num_nodes)
+            loss_all = loss_all + acl_loss_batched(
+                node_features.reshape(-1, node_features.size(-1)),
+                positives, num_nodes, tau=0.1)
             hyperedge_all.append(hypergraph)
+            incidence_weights.append(edge_weight)
 
-        # ccc=hyperedge_all
-        # print(ccc)
+        return hyperedge_all, incidence_weights, loss_all
 
-        return hyperedge_all,loss_all
+
+def topk_incidence_st(probabilities, k):
+    """Hard Top-K topology (Eq. 9) with straight-through connection weights.
+
+    The sparse support is discrete; retained weights are exactly one in the
+    forward pass and differentiate through the soft affinities in backward.
+    Softmax also couples these affinities to the unselected hyperedge logits.
+    Do not reconstruct the weights from the integer indices: that breaks STE.
+    """
+    if k < 1 or probabilities.size(1) < 1:
+        raise ValueError("Top-K and the number of hyperedges must be positive")
+    selected = probabilities.topk(min(k, probabilities.size(1)), dim=1).indices
+    hard = torch.zeros_like(probabilities).scatter_(1, selected, 1.0)
+    incidence = hard + (probabilities - probabilities.detach())
+    # Hyperedge-major order; keep original hyperedge IDs (including gaps).
+    edge_index = hard.T.nonzero(as_tuple=False).T.flip(0).contiguous()
+    edge_weight = incidence[edge_index[0], edge_index[1]]
+    return edge_index, edge_weight
 
 
 class HyperAtten(MessagePassing):
@@ -373,7 +363,7 @@ class HyperAtten(MessagePassing):
                  negative_slope=0.2,
                  dropout=0.1,
                  bias=False):
-        super(HyperAtten, self).__init__(aggr='add')
+        super(HyperAtten, self).__init__(aggr='add', node_dim=0)
         self.soft=nn.Softmax(dim=0)
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -395,10 +385,11 @@ class HyperAtten(MessagePassing):
             self.concat = True
             self.weight = Parameter(torch.Tensor(in_channels, out_channels))
 
-        if bias and concat:
-            self.bias = Parameter(torch.Tensor(heads * out_channels))
-        elif bias and not concat:
-            self.bias = Parameter(torch.Tensor(out_channels))
+        if out_channels % self.heads != 0:
+            raise ValueError("out_channels must be divisible by heads")
+        if bias:
+            output_dim = out_channels if self.concat else out_channels // self.heads
+            self.bias = Parameter(torch.Tensor(output_dim))
         else:
 
             self.register_parameter('bias', None)
@@ -411,101 +402,72 @@ class HyperAtten(MessagePassing):
             glorot(self.att)
         zeros(self.bias)
 
-    def __forward__(self,
-                    x,
-                    hyperedge_index,
-                    alpha=None):
-
-        D = degree(hyperedge_index[0], x.size(0), x.dtype)
-        num_edges = 2 * (hyperedge_index[1].max().item() + 1)
-        B = 1.0 / degree(hyperedge_index[1], int(num_edges/2), x.dtype)
-        # --------------------------------------------------------
-        B[B == float("inf")] = 0
-
-        self.flow = 'source_to_target'
-        out = self.propagate(hyperedge_index, x=x, norm=B, alpha=alpha)
-        self.flow = 'target_to_source'
-        out = self.propagate(hyperedge_index, x=out, norm=D, alpha=alpha)
-
-        return out
-
     def message(self, x_j, edge_index_i, norm, alpha):
-        out = norm[edge_index_i].view(-1, 1, 1) * x_j
-        if alpha is not None:
-            out=alpha.unsqueeze(-1)*out
-        return out
-    def forward(self, x, hyperedge_index):
-        x = torch.matmul(x, self.weight)
-        # hyperedge_index=torch.tensor(hyperedge_index).to(x.device)
-        x1=x.transpose(0,1)
-        x_i = torch.index_select(x1, dim=0, index=torch.tensor(hyperedge_index[0], device=x.device))
-        edge_sums = {}
-        # print("max edge_id:", max(hyperedge_index[0]))
-        for edge_id, node_id in zip(hyperedge_index[1], hyperedge_index[0]):
-            if edge_id not in edge_sums:
-                edge_id = edge_id.item()
-                node_id = node_id.item()
-                edge_sums[edge_id] = x1[node_id, :, :]
+        return (norm[edge_index_i].view(-1, 1, 1, 1)
+                * alpha.unsqueeze(-1) * x_j)
+
+    def forward(self, x, hyperedge_index, incidence_weight=None):
+        """Sparse attention and symmetric hypergraph propagation (Eq. 10-11).
+
+        x: [batch, nodes, in_channels]; incidence_weight: one STE value per
+        node-hyperedge connection. Omitting weights uses a fixed binary graph.
+        """
+        batch_size, num_nodes, _ = x.shape
+        channels_per_head = self.out_channels // self.heads
+        projected = torch.matmul(x, self.weight)
+        x_nodes = projected.reshape(
+            batch_size, num_nodes, self.heads, channels_per_head).transpose(0, 1)
+        node_idx, edge_idx = hyperedge_index
+        if incidence_weight is None:
+            incidence_weight = projected.new_ones(node_idx.numel())
+        incidence_weight = incidence_weight.to(dtype=projected.dtype, device=x.device)
+
+        if node_idx.numel() == 0:
+            # Preserve every isolated node and a valid zero-gradient path.
+            out = x_nodes * 0 + incidence_weight.sum() * 0
+        else:
+            num_edges = int(edge_idx.max().item()) + 1
+            node_degree = projected.new_zeros(num_nodes).index_add(0, node_idx, incidence_weight)
+            edge_degree = projected.new_zeros(num_edges).index_add(0, edge_idx, incidence_weight)
+            node_norm = node_degree.clamp_min(1).rsqrt()
+            edge_norm = edge_degree.clamp_min(1).reciprocal()
+
+            if self.use_attention:
+                # Sum all members of each hyperedge without Python tensor keys.
+                edge_features = x_nodes.new_zeros(
+                    num_edges, batch_size, self.heads, channels_per_head)
+                edge_features = edge_features.index_add(
+                    0, edge_idx,
+                    x_nodes[node_idx] * incidence_weight.view(-1, 1, 1, 1))
+                pairs = torch.cat((x_nodes[node_idx], edge_features[edge_idx]), dim=-1)
+                logits = F.leaky_relu(
+                    (pairs * self.att.unsqueeze(1)).sum(dim=-1), self.negative_slope)
+                alpha = softmax(logits, node_idx, num_nodes=num_nodes)
+                alpha = F.dropout(alpha, p=self.dropout, training=self.training)
             else:
-                edge_sums[edge_id] += x1[node_id, :, :]
-        result_list = torch.stack([value for value in edge_sums.values()], dim=0)
-        # x_j = torch.index_select(result_list, dim=0, index=torch.tensor(hyperedge_index[0], device=x.device))
-        x_j = torch.index_select(result_list, dim=0, index=hyperedge_index[1])
-        # loss_hyper = 0
-        # for k in range(len(edge_sums)):
-        #     for m in range(len(edge_sums)):
-        #         inner_product = torch.sum(edge_sums[k] * edge_sums[m], dim=1, keepdim=True)
-        #         norm_q_i = torch.norm(edge_sums[k], dim=1, keepdim=True)
-        #         norm_q_j = torch.norm(edge_sums[m], dim=1, keepdim=True)
-        #         alpha = inner_product / (norm_q_i * norm_q_j)
-        #         distan = torch.norm(edge_sums[k] - edge_sums[m],dim=1, keepdim=True)
-        #         loss_item = alpha * distan + (1 - alpha) * (torch.clamp(torch.tensor(4.2) - distan, min=0.0))
-        #         loss_hyper += torch.abs(torch.mean(loss_item))
+                alpha = projected.new_ones(node_idx.numel(), 1, self.heads)
+            # Apply differentiable incidence weights in BOTH propagation steps.
+            alpha = alpha * incidence_weight.view(-1, 1, 1)
+            normalized_nodes = x_nodes * node_norm.view(-1, 1, 1, 1)
+            self.flow = 'source_to_target'
+            edges = self.propagate(
+                hyperedge_index, x=(normalized_nodes, None),
+                norm=edge_norm, alpha=alpha, size=(num_nodes, num_edges))
+            # Reverse the indices instead of mutating MessagePassing.flow;
+            # PyG may compile its propagation direction at initialization.
+            out = self.propagate(
+                hyperedge_index.flip(0), x=(edges, None), norm=node_norm,
+                alpha=alpha, size=(num_edges, num_nodes))
 
-
-        # loss_hyper = loss_hyper / ((len(edge_sums) + 1)**2)
-        # print(x_i.shape)  # 例如 [N, F]
-        # print(x_j.shape)
-        # print(self.att.shape)
-        # cat = torch.cat([x_i, x_j], dim=-1)
-        # print("cat.shape:", cat.shape)
-        #
-        # if torch.isnan(cat).any() or torch.isinf(cat).any():
-        #     print("❌ cat contains NaN or Inf!")
-        #
-        # att_applied = cat * self.att
-        # if torch.isnan(att_applied).any() or torch.isinf(att_applied).any():
-        #     print("❌ att_applied contains NaN or Inf!")
-        #
-        # alpha = att_applied.sum(dim=-1)
-        # if torch.isnan(alpha).any() or torch.isinf(alpha).any():
-        #     print("❌ alpha contains NaN or Inf!")
-        #
-        # print("✅ All values look good")
-
-        alpha = (torch.cat([x_i, x_j], dim=-1) * self.att).sum(dim=-1)
-        alpha = F.leaky_relu(alpha, self.negative_slope)####alpha=[594,32] hyperedge_index[0]=594 x.size(0)=[32]
-        # index = torch.tensor(hyperedge_index[0], dtype=torch.long, device=x1.device)
-        # index = torch.tensor(hyperedge_index[0], device=x1.device)
-        alpha = softmax(alpha, hyperedge_index[0], num_nodes=x1.size(0))
-        # print(torch.isnan(alpha).any())
-        # print(alpha.device)
-        # alpha=torch.tensor(alpha).to(x1.device)
-
-        alpha = F.dropout(alpha, p=self.dropout, training=self.training)
-        D = degree(hyperedge_index[0], x1.size(0), x1.dtype)
-        num_edges = 2 * (hyperedge_index[1].max().item() + 1)
-        B = 1.0 / degree(hyperedge_index[1], int(num_edges/2), x1.dtype)
-        B[B == float("inf")] = 0
-        self.flow = 'source_to_target'
-        out = self.propagate(hyperedge_index, x=x1, norm=B, alpha=alpha)
-        self.flow = 'target_to_source'
-        out = self.propagate(hyperedge_index, x=out, norm=D, alpha=alpha)
-        out=out.transpose(0, 1)
-        # constrain_loss = x_i - x_j
-        # constrain_lossfin1=torch.mean(constrain_loss)
-        # constrain_losstotal = abs(constrain_lossfin1) + loss_hyper
+        out = F.elu(out).transpose(0, 1)
+        if self.concat:
+            out = out.reshape(batch_size, num_nodes, self.out_channels)
+        else:
+            out = out.mean(dim=2)
+        if self.bias is not None:
+            out = out + self.bias
         return out
+
     def __repr__(self):
         return "{}({}, {})".format(self.__class__.__name__, self.in_channels,
                                    self.out_channels)
@@ -568,4 +530,4 @@ def acl_loss_batched(node_embeddings, pos_indices_local, num_nodes_per_sample, t
             loss += loss_i
             valid_count += 1
 
-    return loss / valid_count if valid_count > 0 else torch.tensor(0.0, device=node_embeddings.device)
+    return loss / valid_count if valid_count > 0 else node_embeddings.sum() * 0.0
